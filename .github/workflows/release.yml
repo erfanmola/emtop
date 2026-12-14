@@ -1,0 +1,95 @@
+name: Release
+
+# A "v*" tag builds, tests and publishes a release. Running it by hand does the
+# same without publishing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Old glibc versions on purpose, so the binaries run on old distros.
+          - { target: x86_64-unknown-linux-gnu, glibc: "2.28" }
+          - { target: aarch64-unknown-linux-gnu, glibc: "2.28" }
+          - { target: armv7-unknown-linux-gnueabihf, glibc: "2.28" }
+          - { target: riscv64gc-unknown-linux-gnu, glibc: "2.28" }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version from Cargo.toml
+        run: |
+          version=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml ($version)"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Zig as cross linker
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install cargo-zigbuild==0.25.0 ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - run: cargo zigbuild --release --locked --target ${{ matrix.target }}.${{ matrix.glibc }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - run: scripts/package.sh ${{ matrix.target }} "$VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, platform: linux/amd64, image: "rockylinux:8", install: "rpm -i /dist/*.rpm" }
+          - { target: x86_64-unknown-linux-gnu, platform: linux/amd64, image: "ubuntu:20.04", install: "dpkg -i /dist/*.deb" }
+          - { target: aarch64-unknown-linux-gnu, platform: linux/arm64, image: "debian:bookworm-slim", install: "dpkg -i /dist/*.deb" }
+          - { target: armv7-unknown-linux-gnueabihf, platform: linux/arm/v7, image: "debian:bookworm-slim", install: "dpkg -i /dist/*.deb" }
+          - { target: riscv64gc-unknown-linux-gnu, platform: linux/riscv64, image: "debian:trixie-slim", install: "dpkg -i /dist/*.deb" }
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.target }}
+          path: dist
+      - uses: docker/setup-qemu-action@v4
+      - name: Install the package and take one snapshot
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} -v "$PWD/dist:/dist:ro" ${{ matrix.image }} \
+            sh -ec '${{ matrix.install }}; emtop --version; emtop snapshot > /tmp/s.json; grep -q "\"cores\"" /tmp/s.json; head -c 300 /tmp/s.json'
+
+  publish:
+    needs: smoke
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "emtop $GITHUB_REF_NAME" --generate-notes

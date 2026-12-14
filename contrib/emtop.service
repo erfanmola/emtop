@@ -1,0 +1,13 @@
+[Unit]
+Description=emtop metrics API
+After=network.target
+
+[Service]
+ExecStart=%h/.local/bin/emtop serve
+Restart=on-failure
+RestartSec=5
+Nice=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
